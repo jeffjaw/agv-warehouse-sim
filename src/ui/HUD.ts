@@ -12,6 +12,7 @@ import {
 } from '../sim/types.ts';
 
 export type BuildTool =
+  | 'pan'
   | 'oneway'
   | 'rack'
   | 'handoff'
@@ -27,6 +28,8 @@ export interface HudCallbacks {
   onResetLevel: () => void;
   onSetSpeed: (speed: number) => void;
   onRotateCamera: (dir: 1 | -1) => void;
+  onZoomCamera: (factor: number) => void;
+  onRecenterCamera: () => void;
   onToggleAudio: () => boolean;
   onSelectTool: (tool: BuildTool) => void;
   onSelectSku: (sku: SkuColor) => void;
@@ -38,10 +41,10 @@ export interface HudCallbacks {
 }
 
 const DIR_SYMBOLS: Record<Direction, string> = {
-  N: '↑ 北 (N)',
-  E: '→ 東 (E)',
-  S: '↓ 南 (S)',
-  W: '← 西 (W)',
+  N: '↑ 北',
+  E: '→ 東',
+  S: '↓ 南',
+  W: '← 西',
 };
 
 const ORDER_STATUS_TEXT: Record<Order['status'], string> = {
@@ -51,6 +54,13 @@ const ORDER_STATUS_TEXT: Record<Order['status'], string> = {
   assigned_runner: '衝刺出貨',
   completed: '已完成',
   expired: '已逾時',
+};
+
+const HEATMAP_CYCLE: HeatmapMode[] = ['none', 'congestion', 'access'];
+const HEATMAP_LABELS: Record<HeatmapMode, string> = {
+  none: '標準視野',
+  congestion: '塞車熱圖',
+  access: '儲位熱度',
 };
 
 export class HudController {
@@ -63,6 +73,7 @@ export class HudController {
   private activeSpeed = 1;
   private activeHeatmap: HeatmapMode = 'none';
   private rightCollapsed = false;
+  private mobileDrawerOpen = false;
 
   // Cached DOM references for low-overhead 5 Hz telemetry updates
   private levelSelect!: HTMLSelectElement;
@@ -76,6 +87,12 @@ export class HudController {
   private hotSkuText!: HTMLElement;
   private surgeBadge!: HTMLElement;
   private audioBtn!: HTMLButtonElement;
+  private mobileAudioBtn!: HTMLButtonElement;
+  private mobileSpeedBtn!: HTMLButtonElement;
+  private mobileDrawerBtn!: HTMLButtonElement;
+  private mobileDrawerDot!: HTMLElement;
+  private drawerBackdrop!: HTMLElement;
+  private mobileHeatBtn!: HTMLButtonElement;
   private speedButtons = new Map<number, HTMLButtonElement>();
   private toolButtons = new Map<BuildTool, HTMLButtonElement>();
   private subPickerEl!: HTMLElement;
@@ -116,39 +133,39 @@ export class HudController {
             <div class="brand-title">GRIDFLOW<span>AGV</span></div>
           </div>
           <select id="level-select" class="level-select" aria-label="選擇關卡">${levelOptions}</select>
-          <button id="btn-reset" class="btn" title="重置目前關卡">重置</button>
+          <button id="btn-reset" class="btn desktop-only" title="重置目前關卡">重置</button>
         </div>
 
         <div class="kpi-strip">
           <div class="kpi-item">
-            <span class="kpi-label">出貨 / 分</span>
+            <span class="kpi-label">出貨/分</span>
             <span id="kpi-throughput" class="kpi-val">0.0</span>
           </div>
           <div class="kpi-item">
             <span class="kpi-label">已完成</span>
             <span id="kpi-completed" class="kpi-val">0 / 18</span>
           </div>
-          <div class="kpi-item">
+          <div class="kpi-item desktop-only">
             <span class="kpi-label">稼動率</span>
             <span id="kpi-util" class="kpi-val">0%</span>
           </div>
-          <div class="kpi-item">
+          <div class="kpi-item desktop-only">
             <span class="kpi-label">平均等待</span>
             <span id="kpi-wait" class="kpi-val">0.0s</span>
           </div>
           <div class="kpi-item">
-            <span class="kpi-label">塞車警示</span>
+            <span class="kpi-label">塞車</span>
             <span id="kpi-jam" class="kpi-val">0</span>
           </div>
-          <div class="kpi-divider"></div>
-          <div id="hot-sku-pill" class="hot-sku-pill" style="display:none">
+          <div class="kpi-divider desktop-only"></div>
+          <div id="hot-sku-pill" class="hot-sku-pill desktop-only" style="display:none">
             <span id="hot-sku-dot" class="sku-dot"></span>
             <span id="hot-sku-text">熱銷: A</span>
           </div>
           <div id="surge-badge" class="surge-badge" style="display:none">波次 30s</div>
         </div>
 
-        <div class="control-group">
+        <div class="control-group desktop-only">
           <button id="spd-0" class="btn btn-mono" title="暫停 (Space)">⏸</button>
           <button id="spd-1" class="btn btn-mono active" title="1 倍速">1×</button>
           <button id="spd-2" class="btn btn-mono" title="2 倍速">2×</button>
@@ -157,10 +174,22 @@ export class HudController {
           <button id="cam-cw" class="btn btn-mono" title="順時針旋轉 90° (E)">↻</button>
           <button id="btn-audio" class="btn btn-mono" title="開關音效">🔊</button>
         </div>
+
+        <div class="control-group mobile-only">
+          <button id="btn-mobile-speed" class="btn btn-mono active" title="切換倍速">1×</button>
+          <button id="btn-mobile-drawer" class="btn" title="開啟控制中心">
+            控制<span id="mobile-drawer-dot" class="drawer-dot"></span>
+          </button>
+        </div>
       </header>
 
       <aside class="hud-panel tool-dock" aria-label="建造工具列">
-        <div class="dock-section-label">動線與儲區</div>
+        <div class="dock-section-label desktop-only">操作模式</div>
+        <button data-tool="pan" class="btn tool-btn" title="單指拖曳移動視角 (0)">
+          <span class="tool-swatch tool-swatch-pan">✋</span>視角<span class="tool-shortcut">0</span>
+        </button>
+
+        <div class="dock-section-label desktop-only">動線與儲區</div>
         <button data-tool="oneway" class="btn tool-btn active">
           <span class="tool-swatch" style="background:#38bdf8"></span>單行道<span class="tool-shortcut">1</span>
         </button>
@@ -180,7 +209,7 @@ export class HudController {
           <span class="tool-swatch" style="background:#0ea5e9"></span>入庫口<span class="tool-shortcut">6</span>
         </button>
 
-        <div class="dock-section-label">車隊投放</div>
+        <div class="dock-section-label desktop-only">車隊投放</div>
         <button data-tool="runner" class="btn tool-btn">
           <span class="tool-swatch" style="background:#94d2ff"></span>頂升車<span class="tool-shortcut">7</span>
         </button>
@@ -190,14 +219,28 @@ export class HudController {
         <button data-tool="erase" class="btn tool-btn">
           <span class="tool-swatch" style="background:#f43f5e"></span>清除<span class="tool-shortcut">9</span>
         </button>
-
-        <div id="sub-picker" class="sub-picker"></div>
       </aside>
+
+      <div id="sub-picker" class="hud-panel sub-picker-floating"></div>
+
+      <div class="mobile-cam-cluster mobile-only" aria-label="快捷鏡頭控制">
+        <button id="mcam-in" class="hud-panel fab-btn" title="放大" aria-label="放大">＋</button>
+        <button id="mcam-out" class="hud-panel fab-btn" title="縮小" aria-label="縮小">－</button>
+        <button id="mcam-rot" class="hud-panel fab-btn" title="旋轉 90°" aria-label="旋轉 90 度">↻</button>
+        <button id="mcam-center" class="hud-panel fab-btn" title="鏡頭置中" aria-label="鏡頭置中">⌖</button>
+        <button id="mcam-heat" class="hud-panel fab-btn" title="切換熱力圖" aria-label="切換熱力圖">🗺</button>
+      </div>
+
+      <div id="drawer-backdrop" class="drawer-backdrop"></div>
 
       <aside id="right-panel" class="hud-panel right-panel" aria-label="任務與監控面板">
         <div class="panel-header">
           <span class="panel-title">控制中心</span>
-          <button id="btn-collapse" class="btn btn-mono" title="收合/展開面板">−</button>
+          <div style="display:flex;gap:6px">
+            <button id="btn-mobile-audio" class="btn btn-mono mobile-only" title="開關音效">🔊</button>
+            <button id="btn-mobile-reset" class="btn mobile-only" title="重置目前關卡">重置</button>
+            <button id="btn-collapse" class="btn btn-mono" title="收合/關閉面板">−</button>
+          </div>
         </div>
         <div id="right-body" style="display:flex;flex-direction:column;gap:11px">
           <section class="mission-box">
@@ -233,7 +276,7 @@ export class HudController {
         </div>
       </aside>
 
-      <footer class="hud-panel bottom-bar">
+      <footer class="hud-panel bottom-bar desktop-only">
         <div class="hints">
           <span><kbd class="hint-key">左鍵拖曳</kbd>建造 / 畫單行道</span>
           <span><kbd class="hint-key">右鍵拖曳</kbd>或<kbd class="hint-key">WASD</kbd>平移</span>
@@ -274,6 +317,12 @@ export class HudController {
     this.hotSkuText = this.root.querySelector('#hot-sku-text')!;
     this.surgeBadge = this.root.querySelector('#surge-badge')!;
     this.audioBtn = this.root.querySelector('#btn-audio')!;
+    this.mobileAudioBtn = this.root.querySelector('#btn-mobile-audio')!;
+    this.mobileSpeedBtn = this.root.querySelector('#btn-mobile-speed')!;
+    this.mobileDrawerBtn = this.root.querySelector('#btn-mobile-drawer')!;
+    this.mobileDrawerDot = this.root.querySelector('#mobile-drawer-dot')!;
+    this.drawerBackdrop = this.root.querySelector('#drawer-backdrop')!;
+    this.mobileHeatBtn = this.root.querySelector('#mcam-heat')!;
     this.subPickerEl = this.root.querySelector('#sub-picker')!;
     this.rightPanelEl = this.root.querySelector('#right-panel')!;
     this.rightBodyEl = this.root.querySelector('#right-body')!;
@@ -294,9 +343,12 @@ export class HudController {
       this.cb.onSelectLevel(this.levelSelect.value);
     });
 
-    this.root.querySelector('#btn-reset')!.addEventListener('click', () => {
+    const handleReset = () => {
       this.cb.onResetLevel();
-    });
+      this.setMobileDrawer(false);
+    };
+    this.root.querySelector('#btn-reset')!.addEventListener('click', handleReset);
+    this.root.querySelector('#btn-mobile-reset')!.addEventListener('click', handleReset);
 
     for (const spd of [0, 1, 2, 4]) {
       const btn = this.root.querySelector<HTMLButtonElement>(`#spd-${spd}`)!;
@@ -307,13 +359,40 @@ export class HudController {
       });
     }
 
+    const SPEED_CYCLE = [1, 2, 4, 0];
+    this.mobileSpeedBtn.addEventListener('click', () => {
+      const idx = SPEED_CYCLE.indexOf(this.activeSpeed);
+      const next = SPEED_CYCLE[(idx + 1) % SPEED_CYCLE.length];
+      this.setSpeedUI(next);
+      this.cb.onSetSpeed(next);
+    });
+
     this.root.querySelector('#cam-ccw')!.addEventListener('click', () => this.cb.onRotateCamera(-1));
     this.root.querySelector('#cam-cw')!.addEventListener('click', () => this.cb.onRotateCamera(1));
 
-    this.audioBtn.addEventListener('click', () => {
+    // Mobile quick camera cluster
+    this.root.querySelector('#mcam-in')!.addEventListener('click', () => this.cb.onZoomCamera(1.25));
+    this.root.querySelector('#mcam-out')!.addEventListener('click', () => this.cb.onZoomCamera(1 / 1.25));
+    this.root.querySelector('#mcam-rot')!.addEventListener('click', () => this.cb.onRotateCamera(1));
+    this.root.querySelector('#mcam-center')!.addEventListener('click', () => {
+      this.cb.onRecenterCamera();
+      this.showToast('鏡頭已置中');
+    });
+    this.mobileHeatBtn.addEventListener('click', () => {
+      const idx = HEATMAP_CYCLE.indexOf(this.activeHeatmap);
+      const next = HEATMAP_CYCLE[(idx + 1) % HEATMAP_CYCLE.length];
+      this.setHeatmapUI(next);
+      this.cb.onSetHeatmap(next);
+      this.showToast(`疊層：${HEATMAP_LABELS[next]}`);
+    });
+
+    const handleAudioToggle = () => {
       const enabled = this.cb.onToggleAudio();
       this.audioBtn.textContent = enabled ? '🔊' : '🔇';
-    });
+      this.mobileAudioBtn.textContent = enabled ? '🔊' : '🔇';
+    };
+    this.audioBtn.addEventListener('click', handleAudioToggle);
+    this.mobileAudioBtn.addEventListener('click', handleAudioToggle);
 
     this.root.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
       const tool = btn.dataset.tool as BuildTool;
@@ -333,7 +412,19 @@ export class HudController {
       });
     });
 
+    this.mobileDrawerBtn.addEventListener('click', () => {
+      this.setMobileDrawer(!this.mobileDrawerOpen);
+    });
+
+    this.drawerBackdrop.addEventListener('click', () => {
+      this.setMobileDrawer(false);
+    });
+
     this.collapseBtn.addEventListener('click', () => {
+      if (this.isCompactViewport()) {
+        this.setMobileDrawer(false);
+        return;
+      }
       this.rightCollapsed = !this.rightCollapsed;
       this.rightBodyEl.style.display = this.rightCollapsed ? 'none' : 'flex';
       this.rightPanelEl.classList.toggle('collapsed', this.rightCollapsed);
@@ -345,6 +436,7 @@ export class HudController {
       const next = LEVELS[(idx + 1) % LEVELS.length];
       this.levelSelect.value = next.id;
       this.cb.onSelectLevel(next.id);
+      this.setMobileDrawer(false);
     });
 
     this.root.querySelector('#btn-stress')!.addEventListener('click', () => {
@@ -353,6 +445,7 @@ export class HudController {
 
     this.root.querySelector('#btn-json')!.addEventListener('click', () => {
       this.modalTextarea.value = this.cb.onExportJson();
+      this.setMobileDrawer(false);
       this.modalBackdrop.classList.add('open');
     });
 
@@ -382,16 +475,32 @@ export class HudController {
     this.renderSubPicker();
   }
 
+  private isCompactViewport(): boolean {
+    return window.innerWidth <= 820;
+  }
+
+  private setMobileDrawer(open: boolean): void {
+    this.mobileDrawerOpen = open;
+    this.rightPanelEl.classList.toggle('drawer-open', open);
+    this.drawerBackdrop.classList.toggle('open', open);
+    this.mobileDrawerBtn.classList.toggle('active', open);
+    if (open) {
+      this.rightBodyEl.style.display = 'flex';
+      this.rightPanelEl.classList.remove('collapsed');
+      this.collapseBtn.textContent = '✕';
+    } else if (!this.isCompactViewport()) {
+      this.collapseBtn.textContent = this.rightCollapsed ? '+' : '−';
+    }
+  }
+
   private renderSubPicker(): void {
     if (this.activeTool === 'oneway') {
       this.subPickerEl.style.display = 'flex';
       this.subPickerEl.innerHTML = `
-        <div class="sub-picker-row">
-          <span style="font-size:11px;color:var(--text-secondary)">方向</span>
-          <span class="dir-badge">${DIR_SYMBOLS[this.activeDir]}</span>
-        </div>
-        <button id="btn-rot-dir" class="btn" style="width:100%;font-size:11px">旋轉方向 (R)</button>
-        <div style="font-size:10px;color:var(--text-muted);line-height:1.35">提示：按住滑鼠拖曳會自動沿移動方向鋪設單行道</div>
+        <span class="sub-picker-label">單行道</span>
+        <span class="dir-badge">${DIR_SYMBOLS[this.activeDir]}</span>
+        <button id="btn-rot-dir" class="btn sub-picker-action">轉向 (R)</button>
+        <span class="sub-picker-tip">拖曳自動轉向</span>
       `;
       this.subPickerEl.querySelector('#btn-rot-dir')!.addEventListener('click', () => {
         this.cb.onRotateToolDir();
@@ -400,11 +509,11 @@ export class HudController {
       this.subPickerEl.style.display = 'flex';
       const swatches = SKU_LIST.map(
         (sku) =>
-          `<button data-sku="${sku}" class="sku-swatch-btn ${sku === this.activeSku ? 'active' : ''}" style="background:${SKU_HEX[sku]}" title="${SKU_LABELS[sku]}"></button>`
+          `<button data-sku="${sku}" class="sku-swatch-btn ${sku === this.activeSku ? 'active' : ''}" style="background:${SKU_HEX[sku]}" title="${SKU_LABELS[sku]}" aria-label="${SKU_LABELS[sku]}"></button>`
       ).join('');
       this.subPickerEl.innerHTML = `
-        <div style="font-size:11px;color:var(--text-secondary)">貨架品項：${SKU_LABELS[this.activeSku]}</div>
-        <div class="sub-picker-row">${swatches}</div>
+        <span class="sub-picker-label">${SKU_LABELS[this.activeSku]}</span>
+        <div class="sub-picker-swatches">${swatches}</div>
       `;
       this.subPickerEl.querySelectorAll<HTMLButtonElement>('[data-sku]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -413,6 +522,12 @@ export class HudController {
           this.renderSubPicker();
         });
       });
+    } else if (this.activeTool === 'pan') {
+      this.subPickerEl.style.display = 'flex';
+      this.subPickerEl.innerHTML = `
+        <span class="sub-picker-label">✋ 視角模式</span>
+        <span class="sub-picker-tip">單指平移 · 雙指縮放</span>
+      `;
     } else {
       this.subPickerEl.style.display = 'none';
     }
@@ -432,6 +547,8 @@ export class HudController {
   setSpeedUI(speed: number): void {
     this.activeSpeed = speed;
     this.speedButtons.forEach((btn, key) => btn.classList.toggle('active', key === speed));
+    this.mobileSpeedBtn.textContent = speed === 0 ? '⏸' : `${speed}×`;
+    this.mobileSpeedBtn.classList.toggle('active', speed > 0);
   }
 
   getSpeed(): number {
@@ -441,6 +558,7 @@ export class HudController {
   setHeatmapUI(mode: HeatmapMode): void {
     this.activeHeatmap = mode;
     this.heatmapButtons.forEach((btn, key) => btn.classList.toggle('active', key === mode));
+    this.mobileHeatBtn.classList.toggle('active', mode !== 'none');
   }
 
   getHeatmap(): HeatmapMode {
@@ -461,7 +579,7 @@ export class HudController {
     this.kpiThroughput.textContent = kpi.throughputPerMin.toFixed(1);
     this.kpiThroughput.className = `kpi-val ${kpi.throughputPerMin >= 15 ? 'good' : ''}`;
 
-    this.kpiCompleted.textContent = `${kpi.completedOrders} / ${sim.level.objective.targetCompletedOrders}`;
+    this.kpiCompleted.textContent = `${kpi.completedOrders}/${sim.level.objective.targetCompletedOrders}`;
     this.kpiCompleted.className = `kpi-val ${kpi.objectiveCompleted ? 'good' : ''}`;
 
     this.kpiUtil.textContent = `${Math.round(kpi.utilizationPct)}%`;
@@ -471,6 +589,11 @@ export class HudController {
     this.kpiJam.textContent = String(kpi.congestedAgvCount);
     this.kpiJam.className = `kpi-val ${
       kpi.congestedAgvCount >= 4 ? 'danger' : kpi.congestedAgvCount > 0 ? 'warn' : 'good'
+    }`;
+
+    // Mobile drawer notification dot (emerald if mission complete, coral if surge)
+    this.mobileDrawerDot.className = `drawer-dot ${
+      kpi.objectiveCompleted ? 'good' : kpi.surgeActive ? 'danger' : ''
     }`;
 
     // Hot SKU indicator
@@ -487,10 +610,10 @@ export class HudController {
       this.surgeBadge.style.display = 'inline-flex';
       if (kpi.surgeActive) {
         this.surgeBadge.classList.add('active');
-        this.surgeBadge.textContent = `⚡ 爆單中 ${Math.ceil(kpi.surgeSecondsRemaining)}s`;
+        this.surgeBadge.textContent = `⚡ 爆單 ${Math.ceil(kpi.surgeSecondsRemaining)}s`;
       } else {
         this.surgeBadge.classList.remove('active');
-        this.surgeBadge.textContent = `波次倒數 ${Math.ceil(kpi.nextSurgeSeconds)}s`;
+        this.surgeBadge.textContent = `波次 ${Math.ceil(kpi.nextSurgeSeconds)}s`;
       }
     } else {
       this.surgeBadge.style.display = 'none';
@@ -500,8 +623,10 @@ export class HudController {
     this.missionProgressFill.style.width = `${Math.round(kpi.objectiveProgress * 100)}%`;
     this.missionCompleteEl.style.display = kpi.objectiveCompleted ? 'flex' : 'none';
 
-    // Order queue (top 6 active orders)
-    if (!this.rightCollapsed) {
+    // Order queue (top 6 active orders) when drawer/panel is visible
+    const shouldRenderOrders =
+      (!this.isCompactViewport() && !this.rightCollapsed) || this.mobileDrawerOpen;
+    if (shouldRenderOrders) {
       const activeOrders = sim.orders
         .filter((o) => o.status !== 'completed' && o.status !== 'expired')
         .slice(0, 6);

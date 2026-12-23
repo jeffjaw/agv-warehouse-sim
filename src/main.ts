@@ -21,8 +21,12 @@ const sceneMgr = new SceneManager(viewportEl);
 const world = new InstancedWorld(sceneMgr.scene);
 const audio = new SoundEngine();
 
+const isTouchPrimary =
+  window.matchMedia?.('(pointer: coarse)').matches || window.innerWidth <= 820;
+
 let simSpeed = 1;
 let lastSpeedBeforePause = 1;
+// Default to one-way painting so first action is immediately rewarding; mobile users can tap ✋ 視角 anytime
 let activeTool: BuildTool = 'oneway';
 let activeSku: SkuColor = 'amber';
 let activeDir: Direction = 'E';
@@ -49,11 +53,18 @@ const hud = new HudController(hudRootEl, {
   onRotateCamera(dir) {
     sceneMgr.rotate90(dir);
   },
+  onZoomCamera(factor) {
+    sceneMgr.zoomBy(factor);
+  },
+  onRecenterCamera() {
+    sceneMgr.recenter();
+  },
   onToggleAudio() {
     return audio.toggle();
   },
   onSelectTool(tool) {
     activeTool = tool;
+    viewportEl.style.cursor = tool === 'pan' ? 'grab' : 'crosshair';
   },
   onSelectSku(sku) {
     activeSku = sku;
@@ -90,17 +101,47 @@ const hud = new HudController(hudRootEl, {
 
 sceneMgr.focusGrid(sim.grid.width, sim.grid.height);
 hud.syncLevelHeader(sim);
+if (isTouchPrimary) {
+  hud.showToast('提示：單指畫單行道，雙指縮放平移，或切換 ✋ 視角單指移動');
+}
 
-// --- Mouse & Keyboard Editor Interaction ---
-let isPainting = false;
-let isPanning = false;
+// --- Unified Mouse + Multi-Touch Gesture & Editor Controller ---
+interface PointerPos {
+  x: number;
+  y: number;
+}
+
+const activePointers = new Map<number, PointerPos>();
+let gestureMode: 'none' | 'paint' | 'pan' | 'pinch' = 'none';
+let primaryPointerId: number | null = null;
 let lastPanX = 0;
 let lastPanY = 0;
+let prevPinchDist = 0;
+let prevPinchMidX = 0;
+let prevPinchMidY = 0;
+
+// Touch paint grace buffer: avoids accidental build drop if user's 2nd finger lands for pinch-zoom
+let pendingTouchPaint: { x: number; y: number; clientX: number; clientY: number; timer: number } | null = null;
+
 let lastPaintCell: { x: number; y: number } | null = null;
 let hoverCell: { x: number; y: number } | null = null;
 
+function hapticTap(ms = 8): void {
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    navigator.vibrate(ms);
+  }
+}
+
+function clearPendingTouchPaint(): void {
+  if (pendingTouchPaint !== null) {
+    window.clearTimeout(pendingTouchPaint.timer);
+    pendingTouchPaint = null;
+  }
+}
+
 function toolHoverColor(): string {
   switch (activeTool) {
+    case 'pan': return '#94a3b8';
     case 'oneway': return '#38bdf8';
     case 'rack': return SKU_HEX[activeSku];
     case 'handoff': return '#eab308';
@@ -117,52 +158,62 @@ function applyToolAt(x: number, y: number, inferredDir?: Direction | null): void
   if (!sim.grid.inBounds(x, y)) return;
 
   switch (activeTool) {
+    case 'pan':
+      break;
     case 'oneway': {
       const dir = inferredDir ?? activeDir;
       if (sim.editOneWay(x, y, dir)) {
         audio.playRoad();
+        hapticTap(6);
       }
       break;
     }
     case 'rack': {
       if (sim.editCell(x, y, 'rack', { sku: activeSku })) {
         audio.playPlace();
+        hapticTap(10);
       }
       break;
     }
     case 'handoff': {
       if (sim.editCell(x, y, 'handoff')) {
         audio.playPlace();
+        hapticTap(10);
       }
       break;
     }
     case 'charger': {
       if (sim.editCell(x, y, 'charger')) {
         audio.playPlace();
+        hapticTap(10);
       }
       break;
     }
     case 'outbound': {
       if (sim.editCell(x, y, 'outbound')) {
         audio.playPlace();
+        hapticTap(10);
       }
       break;
     }
     case 'inbound': {
       if (sim.editCell(x, y, 'inbound')) {
         audio.playPlace();
+        hapticTap(10);
       }
       break;
     }
     case 'runner': {
       if (sim.spawnAgv('runner', x, y)) {
         audio.playPlace();
+        hapticTap(10);
       }
       break;
     }
     case 'picker': {
       if (sim.spawnAgv('picker', x, y)) {
         audio.playPlace();
+        hapticTap(10);
       }
       break;
     }
@@ -177,10 +228,27 @@ function applyToolAt(x: number, y: number, inferredDir?: Direction | null): void
           changed = sim.editOneWay(x, y, null) || changed;
         }
       }
-      if (changed) audio.playDelete();
+      if (changed) {
+        audio.playDelete();
+        hapticTap(8);
+      }
       break;
     }
   }
+}
+
+function getTwoPointerStats(): { dist: number; midX: number; midY: number } | null {
+  if (activePointers.size < 2) return null;
+  const iter = activePointers.values();
+  const p1 = iter.next().value!;
+  const p2 = iter.next().value!;
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  return {
+    dist: Math.hypot(dx, dy),
+    midX: (p1.x + p2.x) / 2,
+    midY: (p1.y + p2.y) / 2,
+  };
 }
 
 const canvas = sceneMgr.renderer.domElement;
@@ -188,19 +256,62 @@ const canvas = sceneMgr.renderer.domElement;
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
 canvas.addEventListener('pointerdown', (e) => {
-  if (e.button === 2 || e.button === 1 || (e.button === 0 && e.shiftKey)) {
-    isPanning = true;
+  canvas.setPointerCapture(e.pointerId);
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+  // Multi-touch (2+ fingers) ALWAYS transitions smoothly to pinch-zoom + 2-finger pan!
+  if (activePointers.size >= 2) {
+    clearPendingTouchPaint();
+    gestureMode = 'pinch';
+    lastPaintCell = null;
+    hoverCell = null;
+    const stats = getTwoPointerStats()!;
+    prevPinchDist = Math.max(10, stats.dist);
+    prevPinchMidX = stats.midX;
+    prevPinchMidY = stats.midY;
+    return;
+  }
+
+  primaryPointerId = e.pointerId;
+
+  // Right-click, middle-click, Shift+Left, or explicit Pan mode ('pan') -> camera pan
+  if (
+    e.button === 2 ||
+    e.button === 1 ||
+    (e.button === 0 && e.shiftKey) ||
+    activeTool === 'pan'
+  ) {
+    gestureMode = 'pan';
     lastPanX = e.clientX;
     lastPanY = e.clientY;
-    canvas.setPointerCapture(e.pointerId);
+    viewportEl.style.cursor = 'grabbing';
     return;
   }
 
   if (e.button === 0) {
-    isPainting = true;
-    canvas.setPointerCapture(e.pointerId);
+    gestureMode = 'paint';
     const pos = sceneMgr.screenToGrid(e.clientX, e.clientY);
-    if (pos) {
+    hoverCell = pos;
+    if (!pos) return;
+
+    if (e.pointerType === 'touch') {
+      // Short 65ms grace delay on touch so starting a 2-finger pinch never paints stray tiles
+      clearPendingTouchPaint();
+      const timer = window.setTimeout(() => {
+        if (pendingTouchPaint && gestureMode === 'paint' && activePointers.size === 1) {
+          applyToolAt(pendingTouchPaint.x, pendingTouchPaint.y);
+          lastPaintCell = { x: pendingTouchPaint.x, y: pendingTouchPaint.y };
+        }
+        pendingTouchPaint = null;
+      }, 65);
+      pendingTouchPaint = {
+        x: pos.x,
+        y: pos.y,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        timer,
+      };
+    } else {
       applyToolAt(pos.x, pos.y);
       lastPaintCell = pos;
     }
@@ -208,7 +319,31 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 canvas.addEventListener('pointermove', (e) => {
-  if (isPanning) {
+  if (activePointers.has(e.pointerId)) {
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  }
+
+  // Two-finger pinch-zoom + pan
+  if (gestureMode === 'pinch' && activePointers.size >= 2) {
+    const stats = getTwoPointerStats()!;
+    const dx = stats.midX - prevPinchMidX;
+    const dy = stats.midY - prevPinchMidY;
+    sceneMgr.panByScreenDelta(dx, dy);
+
+    const dist = Math.max(10, stats.dist);
+    const ratio = dist / prevPinchDist;
+    if (Math.abs(ratio - 1) > 0.004) {
+      sceneMgr.zoomBy(ratio);
+    }
+
+    prevPinchDist = dist;
+    prevPinchMidX = stats.midX;
+    prevPinchMidY = stats.midY;
+    return;
+  }
+
+  // Single-pointer pan
+  if (gestureMode === 'pan' && e.pointerId === primaryPointerId) {
     const dx = e.clientX - lastPanX;
     const dy = e.clientY - lastPanY;
     lastPanX = e.clientX;
@@ -218,9 +353,23 @@ canvas.addEventListener('pointermove', (e) => {
   }
 
   const pos = sceneMgr.screenToGrid(e.clientX, e.clientY);
-  hoverCell = pos;
+  hoverCell = activeTool === 'pan' ? null : pos;
 
-  if (isPainting && pos) {
+  // Flush pending touch paint immediately once finger drags intentionally across grid
+  if (gestureMode === 'paint' && pendingTouchPaint && e.pointerId === primaryPointerId) {
+    const moved = Math.hypot(
+      e.clientX - pendingTouchPaint.clientX,
+      e.clientY - pendingTouchPaint.clientY
+    );
+    if (moved > 10) {
+      const startPos = { x: pendingTouchPaint.x, y: pendingTouchPaint.y };
+      clearPendingTouchPaint();
+      applyToolAt(startPos.x, startPos.y);
+      lastPaintCell = startPos;
+    }
+  }
+
+  if (gestureMode === 'paint' && pos && e.pointerId === primaryPointerId && !pendingTouchPaint) {
     if (!lastPaintCell || lastPaintCell.x !== pos.x || lastPaintCell.y !== pos.y) {
       // Auto-orient one-way road along drag direction!
       if (activeTool === 'oneway' && lastPaintCell) {
@@ -230,7 +379,6 @@ canvas.addEventListener('pointermove', (e) => {
         if (dragDir) {
           activeDir = dragDir;
           hud.setDirUI(dragDir);
-          // Retroactively orient the start cell so continuous drags form clean pipelines
           sim.editOneWay(lastPaintCell.x, lastPaintCell.y, dragDir);
         }
         applyToolAt(pos.x, pos.y, dragDir ?? activeDir);
@@ -242,17 +390,46 @@ canvas.addEventListener('pointermove', (e) => {
   }
 });
 
-canvas.addEventListener('pointerup', (e) => {
-  isPainting = false;
-  isPanning = false;
-  lastPaintCell = null;
+function handlePointerEnd(e: PointerEvent): void {
+  // Quick single tap on touch (<65ms) still commits placement cleanly!
+  if (pendingTouchPaint && gestureMode === 'paint' && activePointers.size === 1) {
+    const { x, y } = pendingTouchPaint;
+    clearPendingTouchPaint();
+    applyToolAt(x, y);
+  } else {
+    clearPendingTouchPaint();
+  }
+
+  activePointers.delete(e.pointerId);
   if (canvas.hasPointerCapture(e.pointerId)) {
     canvas.releasePointerCapture(e.pointerId);
   }
-});
 
-canvas.addEventListener('pointerleave', () => {
-  hoverCell = null;
+  if (activePointers.size === 0) {
+    gestureMode = 'none';
+    primaryPointerId = null;
+    lastPaintCell = null;
+    viewportEl.style.cursor = activeTool === 'pan' ? 'grab' : 'crosshair';
+    if (e.pointerType === 'touch') {
+      hoverCell = null;
+    }
+  } else if (activePointers.size === 1 && gestureMode === 'pinch') {
+    // Transition smoothly back to pan after lifting one finger from a pinch
+    const [remainingId, remainingPos] = activePointers.entries().next().value!;
+    primaryPointerId = remainingId;
+    gestureMode = 'pan';
+    lastPanX = remainingPos.x;
+    lastPanY = remainingPos.y;
+  }
+}
+
+canvas.addEventListener('pointerup', handlePointerEnd);
+canvas.addEventListener('pointercancel', handlePointerEnd);
+
+canvas.addEventListener('pointerleave', (e) => {
+  if (e.pointerType === 'mouse') {
+    hoverCell = null;
+  }
 });
 
 canvas.addEventListener(
@@ -266,6 +443,8 @@ canvas.addEventListener(
 );
 
 const TOOL_HOTKEYS: Record<string, BuildTool> = {
+  Digit0: 'pan',
+  KeyV: 'pan',
   Digit1: 'oneway',
   Digit2: 'rack',
   Digit3: 'handoff',
@@ -295,6 +474,7 @@ window.addEventListener('keydown', (e) => {
   } else if (TOOL_HOTKEYS[e.code]) {
     activeTool = TOOL_HOTKEYS[e.code];
     hud.setToolUI(activeTool);
+    viewportEl.style.cursor = activeTool === 'pan' ? 'grab' : 'crosshair';
   }
 });
 

@@ -53,7 +53,8 @@ export class SceneManager {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const isCoarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isCoarsePointer ? 1.5 : 2));
     this.renderer.setSize(w, h);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -68,7 +69,8 @@ export class SceneManager {
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(new OutputPass());
 
-    this.setupLighting();
+    this.setupLighting(isCoarsePointer ? 1024 : 2048);
+    this.handleResize();
     this.updateCameraTransform(1);
 
     window.addEventListener('resize', this.handleResize);
@@ -76,7 +78,7 @@ export class SceneManager {
     window.addEventListener('keyup', this.handleKeyUp);
   }
 
-  private setupLighting(): void {
+  private setupLighting(shadowSize: number): void {
     // Soft ambient architectural hemisphere light
     const hemi = new THREE.HemisphereLight('#c8d8ee', '#161b24', 0.95);
     this.scene.add(hemi);
@@ -85,8 +87,8 @@ export class SceneManager {
     const keyLight = new THREE.DirectionalLight('#fff4e6', 1.65);
     keyLight.position.set(18, 32, 16);
     keyLight.castShadow = true;
-    keyLight.shadow.mapSize.width = 2048;
-    keyLight.shadow.mapSize.height = 2048;
+    keyLight.shadow.mapSize.width = shadowSize;
+    keyLight.shadow.mapSize.height = shadowSize;
     keyLight.shadow.camera.near = 4;
     keyLight.shadow.camera.far = 90;
     const d = 24;
@@ -104,7 +106,13 @@ export class SceneManager {
     this.scene.add(rimLight);
   }
 
+  private lastFocusW = 16;
+  private lastFocusH = 12;
+  private effectiveFrustumSize = 18;
+
   focusGrid(width: number, height: number): void {
+    this.lastFocusW = width;
+    this.lastFocusH = height;
     const cx = (width - 1) / 2;
     const cz = (height - 1) / 2;
     this.desiredTarget.set(cx, 0, cz);
@@ -117,17 +125,24 @@ export class SceneManager {
     this.updateCameraTransform(1);
   }
 
+  recenter(): void {
+    const cx = (this.lastFocusW - 1) / 2;
+    const cz = (this.lastFocusH - 1) / 2;
+    this.desiredTarget.set(cx, 0, cz);
+    this.desiredZoom = 1.0;
+  }
+
   rotate90(direction: 1 | -1): void {
     this.desiredYaw += (Math.PI / 2) * direction;
   }
 
   zoomBy(deltaFactor: number): void {
-    this.desiredZoom = THREE.MathUtils.clamp(this.desiredZoom * deltaFactor, 0.52, 2.8);
+    this.desiredZoom = THREE.MathUtils.clamp(this.desiredZoom * deltaFactor, 0.48, 3.2);
   }
 
   panByScreenDelta(dxPx: number, dyPx: number): void {
     const h = Math.max(1, this.container.clientHeight);
-    const worldPerPixel = (this.frustumSize / this.zoom) / h;
+    const worldPerPixel = (this.effectiveFrustumSize / this.zoom) / h;
 
     // Camera right & forward projected on XZ ground plane
     const right = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
@@ -203,10 +218,14 @@ export class SceneManager {
     const h = Math.max(1, this.container.clientHeight);
     const aspect = w / h;
 
-    this.camera.left = (-this.frustumSize * aspect) / 2;
-    this.camera.right = (this.frustumSize * aspect) / 2;
-    this.camera.top = this.frustumSize / 2;
-    this.camera.bottom = -this.frustumSize / 2;
+    // On portrait phones, widen the orthographic frustum so the full isometric diamond fits with side margins
+    this.effectiveFrustumSize =
+      aspect < 1 ? (this.frustumSize * 1.24) / Math.max(0.42, aspect) : this.frustumSize;
+
+    this.camera.left = (-this.effectiveFrustumSize * aspect) / 2;
+    this.camera.right = (this.effectiveFrustumSize * aspect) / 2;
+    this.camera.top = this.effectiveFrustumSize / 2;
+    this.camera.bottom = -this.effectiveFrustumSize / 2;
     this.camera.updateProjectionMatrix();
 
     this.renderer.setSize(w, h);
