@@ -6,6 +6,7 @@ import {
   type AgvEntity,
   type AgvType,
   type CellKind,
+  type CoachTip,
   type Direction,
   type GridPos,
   type KpiSnapshot,
@@ -132,10 +133,25 @@ export class SimulationEngine {
       totalActiveTicks: 0,
       battery: 78 + Math.floor(this.rand() * 22),
       chargerTarget: null,
+      lastAssignedTick: -1,
+      idleReason: '準備接單中...',
     };
 
     this.agvs.push(agv);
     return agv;
+  }
+
+  /**
+   * Immediately injects a burst of orders so newly added AGVs or stress tests activate right away.
+   */
+  spawnOrdersBurst(count: number): number {
+    let created = 0;
+    for (let i = 0; i < count; i++) {
+      const before = this.orders.length;
+      this.spawnOrder(true);
+      if (this.orders.length > before) created++;
+    }
+    return created;
   }
 
   removeAgvAt(x: number, y: number): boolean {
@@ -245,13 +261,15 @@ export class SimulationEngine {
     return list.length > 0 ? list : ['amber'];
   }
 
-  private spawnOrder(): void {
+  private spawnOrder(allowHigherCap = false): void {
     const available = this.getAvailableSkus();
-    // Active orders cap to keep UI crisp & playable
+    // Scale active order cap with fleet size so adding extra AGVs can always be utilized
     const activeOrders = this.orders.filter(
       (o) => o.status !== 'completed' && o.status !== 'expired'
     );
-    if (activeOrders.length >= 24) return;
+    const dynamicCap = Math.max(24, Math.min(80, this.agvs.length + 12));
+    const cap = allowHigherCap ? dynamicCap : Math.min(36, Math.max(24, Math.ceil(this.agvs.length * 0.75)));
+    if (activeOrders.length >= cap) return;
 
     // 55% chance to pick current Hot SKU if available & enabled
     let sku: SkuColor;
@@ -410,9 +428,12 @@ export class SimulationEngine {
     const hasPickers = this.agvs.some((a) => a.type === 'picker');
     const useHandoffMode = !this.level.allowDirectRunnerPick && hasPickers && handoffs.length > 0;
 
-    for (const agv of this.agvs) {
-      if (agv.state !== 'idle') continue;
+    // Fair round-robin order: never-assigned AGVs go first (newest spawned first so player-added cars move immediately!)
+    const idleAgvs = this.agvs
+      .filter((a) => a.state === 'idle')
+      .sort((a, b) => a.lastAssignedTick - b.lastAssignedTick || b.id - a.id);
 
+    for (const agv of idleAgvs) {
       // Priority 1: Low battery -> head to nearest charger
       if (this.level.enableBattery && agv.battery <= LOW_BATTERY_THRESHOLD && chargers.length > 0) {
         const charger = this.pickBestCharger(agv, chargers);
@@ -422,6 +443,8 @@ export class SimulationEngine {
             agv.chargerTarget = { x: charger.x, y: charger.y };
             agv.path = path;
             agv.state = 'moving_to_charger';
+            agv.lastAssignedTick = this.tick;
+            agv.idleReason = null;
             continue;
           }
         }
@@ -470,13 +493,19 @@ export class SimulationEngine {
   ): void {
     // Find oldest pending order
     const order = this.orders.find((o) => o.status === 'pending');
-    if (!order) return;
+    if (!order) {
+      agv.idleReason = '待命中：目前無待揀訂單（點「⚡ 來單」可立即派單）';
+      return;
+    }
 
     // Find best rack containing this SKU
     const racks = this.grid.cells.filter(
       (c) => c.kind === 'rack' && c.sku === order.sku && c.stock > 0
     );
-    if (racks.length === 0) return;
+    if (racks.length === 0) {
+      agv.idleReason = '等待貨架自動補貨中...';
+      return;
+    }
 
     // Find destination: prefer handoff station with open space; fallback to outbound if no handoffs
     let dropoff: GridPos | null = null;
@@ -500,10 +529,14 @@ export class SimulationEngine {
         }
       }
       // If all handoffs are full, Picker cannot accept yet -> creates upstream backpressure!
-      if (!dropoff) return;
+      if (!dropoff) {
+        agv.idleReason = '接駁站已滿！請擴建「接駁站」或加派頂升車清貨';
+        return;
+      }
     } else if (outbounds.length > 0) {
       dropoff = { x: outbounds[0].x, y: outbounds[0].y };
     } else {
+      agv.idleReason = '地圖缺少接駁站或出貨口，請建造後即可出發';
       return;
     }
 
@@ -529,9 +562,12 @@ export class SimulationEngine {
         agv.dropoffTarget = dropoff;
         agv.path = route.path;
         agv.state = 'moving_to_pickup';
+        agv.lastAssignedTick = this.tick;
+        agv.idleReason = null;
         return;
       }
     }
+    agv.idleReason = '無法抵達目標貨架（請檢查通道是否被封閉）';
   }
 
   private assignRunnerFromHandoff(
@@ -539,7 +575,10 @@ export class SimulationEngine {
     handoffs: Array<{ x: number; y: number }>,
     outbounds: Array<{ x: number; y: number }>
   ): void {
-    if (outbounds.length === 0) return;
+    if (outbounds.length === 0) {
+      agv.idleReason = '地圖缺少出貨口，無法配送';
+      return;
+    }
 
     // Look for any unreserved crate waiting on a Handoff Station
     let bestHandoff: { x: number; y: number; crateIdx: number; score: number } | null = null;
@@ -556,7 +595,10 @@ export class SimulationEngine {
       }
     }
 
-    if (!bestHandoff) return;
+    if (!bestHandoff) {
+      agv.idleReason = '待命中：等待「取箱車」將貨物放上黃框接駁站';
+      return;
+    }
 
     const handoffCell = this.grid.get(bestHandoff.x, bestHandoff.y)!;
     const crate = handoffCell.buffer[bestHandoff.crateIdx];
@@ -574,7 +616,10 @@ export class SimulationEngine {
       { x: bestHandoff.x, y: bestHandoff.y },
       agv.type
     );
-    if (!path) return;
+    if (!path) {
+      agv.idleReason = '無法抵達接駁站（請檢查通道是否暢通）';
+      return;
+    }
 
     crate.reservedByAgvId = agv.id;
     if (crate.orderId !== null) {
@@ -591,20 +636,31 @@ export class SimulationEngine {
     agv.dropoffTarget = { x: bestOut.x, y: bestOut.y };
     agv.path = path;
     agv.state = 'moving_to_pickup';
+    agv.lastAssignedTick = this.tick;
+    agv.idleReason = null;
   }
 
   private assignDirectRunnerOrder(
     agv: AgvEntity,
     outbounds: Array<{ x: number; y: number }>
   ): void {
-    if (outbounds.length === 0) return;
+    if (outbounds.length === 0) {
+      agv.idleReason = '地圖缺少出貨口，無法出貨';
+      return;
+    }
     const order = this.orders.find((o) => o.status === 'pending');
-    if (!order) return;
+    if (!order) {
+      agv.idleReason = '待命中：目前無待處理訂單（點「⚡ 來單」可立即派單）';
+      return;
+    }
 
     const racks = this.grid.cells.filter(
       (c) => c.kind === 'rack' && c.sku === order.sku && c.stock > 0
     );
-    if (racks.length === 0) return;
+    if (racks.length === 0) {
+      agv.idleReason = '等待貨架自動補貨中...';
+      return;
+    }
 
     racks.sort(
       (a, b) =>
@@ -630,8 +686,11 @@ export class SimulationEngine {
       agv.dropoffTarget = { x: bestOut.x, y: bestOut.y };
       agv.path = route.path;
       agv.state = 'moving_to_pickup';
+      agv.lastAssignedTick = this.tick;
+      agv.idleReason = null;
       return;
     }
+    agv.idleReason = '無法抵達目標貨架（請檢查通道是否被封閉）';
   }
 
   private stepAgvs(): void {
@@ -1176,6 +1235,125 @@ export class SimulationEngine {
       ),
       objectiveCompleted: this.objectiveCompleted,
     };
+  }
+
+  /**
+   * Produces a concise, context-aware coaching tip based on live bottlenecks or current level goal.
+   */
+  getCoachTip(): CoachTip {
+    if (this.objectiveCompleted) {
+      return {
+        tone: 'good',
+        text: '🎉 關卡達標！可點「控制」前往下一關，或繼續微調動線衝高出貨/分',
+      };
+    }
+
+    const congested = this.agvs.filter((a) => a.waitTicks >= 6).length;
+    if (congested >= 3) {
+      return {
+        tone: 'warn',
+        text: `⚠ ${congested} 台車塞車中！用「單行道」按住拖曳畫出反向雙車道即可疏通`,
+      };
+    }
+
+    const handoffs = this.grid.findCellsByKind('handoff');
+    const hasPickers = this.agvs.some((a) => a.type === 'picker');
+    const useHandoffMode = !this.level.allowDirectRunnerPick && hasPickers && handoffs.length > 0;
+
+    if (useHandoffMode) {
+      const fullHandoffs = handoffs.filter((h) => h.buffer.length >= h.bufferCapacity).length;
+      if (fullHandoffs > 0 && fullHandoffs === handoffs.length) {
+        return {
+          tone: 'warn',
+          text: '⚠ 所有黃框接駁站都滿載了！請擴建「接駁站」或加派「頂升車」清貨',
+        };
+      }
+    }
+
+    const idleAgvs = this.agvs.filter((a) => a.state === 'idle');
+    const pendingOrders = this.orders.filter((o) => o.status === 'pending').length;
+    if (idleAgvs.length >= 4 && pendingOrders === 0) {
+      if (useHandoffMode) {
+        const handoffCrates = handoffs.reduce((sum, h) => sum + h.buffer.length, 0);
+        if (handoffCrates === 0) {
+          return {
+            tone: 'info',
+            text: `💡 ${idleAgvs.length} 台車待命中（目前無待處理訂單）— 點「⚡ 來單」立即派單讓車隊動起來`,
+          };
+        }
+      } else {
+        return {
+          tone: 'info',
+          text: `💡 ${idleAgvs.length} 台車待命中（車隊運能大於訂單）— 點「⚡ 來單」立刻派單測試車流`,
+        };
+      }
+    }
+
+    switch (this.level.id) {
+      case 'level-1':
+        return {
+          tone: 'info',
+          text: '👉 目標：選「單行道」在中央走道上下拖曳鋪出反向單行道，讓頂升車順暢往返貨架與綠框出貨口',
+        };
+      case 'level-2':
+        return {
+          tone: 'info',
+          text: '👉 雙車種分工：取箱車（高柱）揀貨放上「黃框接駁站」→ 頂升車（低身）接手衝刺「綠框出貨口」',
+        };
+      case 'level-3':
+        return {
+          tone: 'info',
+          text: '👉 高壓管理：注意熱銷品與爆單波次，切「熱力圖」找瓶頸並適時補「充電樁」與「接駁站」',
+        };
+      default:
+        return {
+          tone: 'info',
+          text: '👉 沙盒模式：點任何車輛可查狀態；按「+10 車」與「⚡ 來單」隨時壓測百車調度',
+        };
+    }
+  }
+
+  /**
+   * Returns a human-readable status line for inspecting an AGV or tile at (x, y).
+   */
+  inspectAt(x: number, y: number): string | null {
+    const agv = this.agvs.find((a) => a.x === x && a.y === y);
+    if (agv) {
+      const role = agv.type === 'runner' ? '頂升車' : '取箱車';
+      const bat = this.level.enableBattery ? ` · 電量 ${Math.round(agv.battery)}%` : '';
+      if (agv.state === 'idle') {
+        return `${role} #${agv.id}（${agv.idleReason ?? '待命中'}）${bat}`;
+      }
+      if (agv.waitTicks >= 6) {
+        return `${role} #${agv.id} · 塞車等待中（建議畫單行道疏通）${bat}`;
+      }
+      const stateLabel: Record<typeof agv.state, string> = {
+        moving_to_pickup: agv.type === 'runner' && !this.level.allowDirectRunnerPick ? '前往接駁站取貨' : '前往貨架揀貨',
+        loading: '裝載貨物中',
+        moving_to_handoff: '運送至黃框接駁站',
+        unloading: '卸貨中',
+        moving_to_outbound: '衝刺前往綠框出貨口',
+        moving_to_charger: '前往充電樁',
+        charging: '充電中',
+      };
+      return `${role} #${agv.id} · ${stateLabel[agv.state]}${bat}`;
+    }
+
+    const cell = this.grid.get(x, y);
+    if (!cell) return null;
+    if (cell.kind === 'handoff') {
+      return `黃框接駁站 (${x},${y}) · 緩衝貨物 ${cell.buffer.length}/${cell.bufferCapacity}（取箱車放貨 → 頂升車取貨）`;
+    }
+    if (cell.kind === 'rack' && cell.sku) {
+      return `貨架 (${x},${y}) · 庫存 ${cell.stock}/${cell.maxStock}`;
+    }
+    if (cell.kind === 'outbound') {
+      return `綠框出貨口 (${x},${y}) · 頂升車將貨物送達此處即完成訂單`;
+    }
+    if (cell.kind === 'charger') {
+      return `充電樁 (${x},${y}) · 低電量 AGV 自動前來充電`;
+    }
+    return null;
   }
 
   exportJson(): string {

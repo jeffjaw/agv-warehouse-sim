@@ -557,6 +557,9 @@ export class InstancedWorld {
         ledColor = LED_WARN;
       } else if (agv.state === 'charging') {
         ledColor = LED_CHARGE;
+      } else if (agv.state === 'idle') {
+        this.tmpColor.set('#475569');
+        ledColor = this.tmpColor;
       } else if (agv.cargoSku) {
         ledColor = LED_CARRY;
       } else {

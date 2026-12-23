@@ -76,6 +76,15 @@ const hud = new HudController(hudRootEl, {
   onSetHeatmap(mode) {
     heatmapMode = mode;
   },
+  onSpawnOrdersBurst() {
+    const added = sim.spawnOrdersBurst(6);
+    audio.playPlace();
+    hud.showToast(
+      added > 0
+        ? `⚡ 已派發 ${added} 筆新訂單！待命車輛即將出動`
+        : '目前訂單佇列已滿載運作中'
+    );
+  },
   onStressTestBatch() {
     let added = 0;
     if (sim.level.allowDirectRunnerPick) {
@@ -83,8 +92,11 @@ const hud = new HudController(hudRootEl, {
     } else {
       added = sim.spawnFleetBatch('picker', 5) + sim.spawnFleetBatch('runner', 5);
     }
+    const burst = sim.spawnOrdersBurst(Math.max(6, added));
     audio.playPlace();
-    hud.showToast(`已新增 ${added} 台 AGV（目前車隊共 ${sim.agvs.length} 台）`);
+    hud.showToast(
+      `已新增 ${added} 台 AGV + 派發 ${burst} 筆訂單（車隊共 ${sim.agvs.length} 台）`
+    );
   },
   onExportJson() {
     return sim.exportJson();
@@ -102,7 +114,7 @@ const hud = new HudController(hudRootEl, {
 sceneMgr.focusGrid(sim.grid.width, sim.grid.height);
 hud.syncLevelHeader(sim);
 if (isTouchPrimary) {
-  hud.showToast('提示：單指畫單行道，雙指縮放平移，或切換 ✋ 視角單指移動');
+  hud.showToast('單指畫單行道 · 雙指縮放平移 · 點「?」查看完整指南');
 }
 
 // --- Unified Mouse + Multi-Touch Gesture & Editor Controller ---
@@ -114,6 +126,9 @@ interface PointerPos {
 const activePointers = new Map<number, PointerPos>();
 let gestureMode: 'none' | 'paint' | 'pan' | 'pinch' = 'none';
 let primaryPointerId: number | null = null;
+let panStartX = 0;
+let panStartY = 0;
+let panMovedDist = 0;
 let lastPanX = 0;
 let lastPanY = 0;
 let prevPinchDist = 0;
@@ -204,16 +219,37 @@ function applyToolAt(x: number, y: number, inferredDir?: Direction | null): void
       break;
     }
     case 'runner': {
-      if (sim.spawnAgv('runner', x, y)) {
+      const spawned = sim.spawnAgv('runner', x, y);
+      if (spawned) {
         audio.playPlace();
         hapticTap(10);
+        const handoffs = sim.grid.findCellsByKind('handoff');
+        const hasPickers = sim.agvs.some((a) => a.type === 'picker');
+        const handoffMode = !sim.level.allowDirectRunnerPick && hasPickers && handoffs.length > 0;
+        const pendingCount = sim.orders.filter((o) => o.status === 'pending').length;
+        if (pendingCount === 0) sim.spawnOrdersBurst(1);
+
+        if (handoffMode) {
+          const cratesWaiting = handoffs.reduce((s, h) => s + h.buffer.length, 0);
+          hud.showToast(
+            cratesWaiting > 0
+              ? `已投放頂升車 #${spawned.id} — 前往接駁站取貨出貨！`
+              : `已投放頂升車 #${spawned.id}（已補單，等取箱車放上黃框接駁站即出發）`
+          );
+        } else {
+          hud.showToast(`已投放頂升車 #${spawned.id} — 已自動派單出發！`);
+        }
       }
       break;
     }
     case 'picker': {
-      if (sim.spawnAgv('picker', x, y)) {
+      const spawned = sim.spawnAgv('picker', x, y);
+      if (spawned) {
         audio.playPlace();
         hapticTap(10);
+        const pendingCount = sim.orders.filter((o) => o.status === 'pending').length;
+        if (pendingCount === 0) sim.spawnOrdersBurst(1);
+        hud.showToast(`已投放取箱車 #${spawned.id} — 已自動派單前往貨架揀貨！`);
       }
       break;
     }
@@ -274,7 +310,7 @@ canvas.addEventListener('pointerdown', (e) => {
 
   primaryPointerId = e.pointerId;
 
-  // Right-click, middle-click, Shift+Left, or explicit Pan mode ('pan') -> camera pan
+  // Right-click, middle-click, Shift+Left, or explicit Pan mode ('pan') -> camera pan (or tap-to-inspect)
   if (
     e.button === 2 ||
     e.button === 1 ||
@@ -282,6 +318,9 @@ canvas.addEventListener('pointerdown', (e) => {
     activeTool === 'pan'
   ) {
     gestureMode = 'pan';
+    panStartX = e.clientX;
+    panStartY = e.clientY;
+    panMovedDist = 0;
     lastPanX = e.clientX;
     lastPanY = e.clientY;
     viewportEl.style.cursor = 'grabbing';
@@ -346,6 +385,7 @@ canvas.addEventListener('pointermove', (e) => {
   if (gestureMode === 'pan' && e.pointerId === primaryPointerId) {
     const dx = e.clientX - lastPanX;
     const dy = e.clientY - lastPanY;
+    panMovedDist = Math.max(panMovedDist, Math.hypot(e.clientX - panStartX, e.clientY - panStartY));
     lastPanX = e.clientX;
     lastPanY = e.clientY;
     sceneMgr.panByScreenDelta(dx, dy);
@@ -391,6 +431,20 @@ canvas.addEventListener('pointermove', (e) => {
 });
 
 function handlePointerEnd(e: PointerEvent): void {
+  // Tap-to-inspect in Pan mode when finger/mouse didn't drag
+  if (
+    gestureMode === 'pan' &&
+    activeTool === 'pan' &&
+    e.pointerId === primaryPointerId &&
+    panMovedDist < 9
+  ) {
+    const pos = sceneMgr.screenToGrid(e.clientX, e.clientY);
+    if (pos) {
+      const info = sim.inspectAt(pos.x, pos.y);
+      if (info) hud.showToast(info);
+    }
+  }
+
   // Quick single tap on touch (<65ms) still commits placement cleanly!
   if (pendingTouchPaint && gestureMode === 'paint' && activePointers.size === 1) {
     const { x, y } = pendingTouchPaint;

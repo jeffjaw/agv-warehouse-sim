@@ -108,6 +108,15 @@ export interface AgvEntity {
   battery: number;
   /** Assigned charger cell */
   chargerTarget: GridPos | null;
+  /** Tick when AGV was last dispatched (for fair round-robin dispatch) */
+  lastAssignedTick: number;
+  /** Human-readable diagnostic reason when state === 'idle' */
+  idleReason: string | null;
+}
+
+export interface CoachTip {
+  tone: 'info' | 'warn' | 'good';
+  text: string;
 }
 
 export interface Order {

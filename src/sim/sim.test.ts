@@ -109,4 +109,25 @@ describe('AGV Warehouse Simulation Engine (Pure Logic / Zero Three.js)', () => {
     expect(sim2.grid.get(9, 5)?.oneWay).toBe('E');
     expect(sim2.agvs.length).toBe(level3.initialAgvs.length);
   });
+
+  it('Newly spawned AGVs get prioritized fairly and start moving when orders burst', () => {
+    const level1 = getLevelById('level-1');
+    const sim = new SimulationEngine(level1);
+    for (let i = 0; i < 40; i++) sim.step();
+
+    // Spawn a brand-new Runner and inject 1 order
+    const fresh = sim.spawnAgv('runner', 1, 5)!;
+    expect(fresh).not.toBeNull();
+    sim.spawnOrdersBurst(1);
+
+    const startX = fresh.x;
+    const startY = fresh.y;
+    for (let i = 0; i < 15; i++) sim.step();
+
+    // Fresh AGV must have been assigned and actually moved!
+    expect(fresh.lastAssignedTick).toBeGreaterThanOrEqual(40);
+    expect(fresh.x !== startX || fresh.y !== startY).toBe(true);
+    expect(sim.inspectAt(fresh.x, fresh.y)).toContain(`#${fresh.id}`);
+    expect(sim.getCoachTip().text.length).toBeGreaterThan(5);
+  });
 });

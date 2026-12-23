@@ -35,6 +35,7 @@ export interface HudCallbacks {
   onSelectSku: (sku: SkuColor) => void;
   onRotateToolDir: () => void;
   onSetHeatmap: (mode: HeatmapMode) => void;
+  onSpawnOrdersBurst: () => void;
   onStressTestBatch: () => void;
   onExportJson: () => string;
   onImportJson: (raw: string) => boolean;
@@ -63,6 +64,8 @@ const HEATMAP_LABELS: Record<HeatmapMode, string> = {
   access: '儲位熱度',
 };
 
+const GUIDE_SEEN_KEY = 'gridflow_agv_guide_seen_v1';
+
 export class HudController {
   private root: HTMLElement;
   private cb: HudCallbacks;
@@ -74,6 +77,7 @@ export class HudController {
   private activeHeatmap: HeatmapMode = 'none';
   private rightCollapsed = false;
   private mobileDrawerOpen = false;
+  private allowDirectRunnerPick = true;
 
   // Cached DOM references for low-overhead 5 Hz telemetry updates
   private levelSelect!: HTMLSelectElement;
@@ -86,6 +90,8 @@ export class HudController {
   private hotSkuDot!: HTMLElement;
   private hotSkuText!: HTMLElement;
   private surgeBadge!: HTMLElement;
+  private coachStripEl!: HTMLElement;
+  private coachTextEl!: HTMLElement;
   private audioBtn!: HTMLButtonElement;
   private mobileAudioBtn!: HTMLButtonElement;
   private mobileSpeedBtn!: HTMLButtonElement;
@@ -110,9 +116,10 @@ export class HudController {
   private toastEl!: HTMLElement;
   private toastTimer: number | null = null;
 
-  // JSON Modal
+  // Modals
   private modalBackdrop!: HTMLElement;
   private modalTextarea!: HTMLTextAreaElement;
+  private guideBackdrop!: HTMLElement;
 
   constructor(root: HTMLElement, callbacks: HudCallbacks) {
     this.root = root;
@@ -134,6 +141,7 @@ export class HudController {
           </div>
           <select id="level-select" class="level-select" aria-label="選擇關卡">${levelOptions}</select>
           <button id="btn-reset" class="btn desktop-only" title="重置目前關卡">重置</button>
+          <button id="btn-guide" class="btn desktop-only" title="開啟玩法說明">? 指南</button>
         </div>
 
         <div class="kpi-strip">
@@ -177,15 +185,21 @@ export class HudController {
 
         <div class="control-group mobile-only">
           <button id="btn-mobile-speed" class="btn btn-mono active" title="切換倍速">1×</button>
+          <button id="btn-mobile-guide" class="btn btn-mono" title="玩法指南">?</button>
           <button id="btn-mobile-drawer" class="btn" title="開啟控制中心">
             控制<span id="mobile-drawer-dot" class="drawer-dot"></span>
           </button>
         </div>
       </header>
 
+      <div id="coach-strip" class="hud-panel coach-strip" role="status" aria-live="polite">
+        <span id="coach-text" class="coach-text"></span>
+        <button id="btn-quick-orders" class="btn coach-action-btn" title="立即新增 6 筆訂單讓待命車出發">⚡ 來單</button>
+      </div>
+
       <aside class="hud-panel tool-dock" aria-label="建造工具列">
         <div class="dock-section-label desktop-only">操作模式</div>
-        <button data-tool="pan" class="btn tool-btn" title="單指拖曳移動視角 (0)">
+        <button data-tool="pan" class="btn tool-btn" title="單指拖曳移動視角 / 點選車輛查狀態 (0)">
           <span class="tool-swatch tool-swatch-pan">✋</span>視角<span class="tool-shortcut">0</span>
         </button>
 
@@ -270,9 +284,10 @@ export class HudController {
           </div>
 
           <div class="utility-row">
-            <button id="btn-stress" class="btn" title="一次增加 10 台 AGV 壓測車流">+10 車壓測</button>
-            <button id="btn-json" class="btn" title="匯出或匯入 JSON 地圖">JSON 存檔</button>
+            <button id="btn-drawer-orders" class="btn" title="立即派發 6 筆新訂單">⚡ +6 來單</button>
+            <button id="btn-stress" class="btn" title="一次增加 10 台 AGV 並派發壓測訂單">+10 車壓測</button>
           </div>
+          <button id="btn-json" class="btn" style="width:100%" title="匯出或匯入 JSON 地圖">JSON 地圖匯出 / 匯入</button>
         </div>
       </aside>
 
@@ -280,7 +295,7 @@ export class HudController {
         <div class="hints">
           <span><kbd class="hint-key">左鍵拖曳</kbd>建造 / 畫單行道</span>
           <span><kbd class="hint-key">右鍵拖曳</kbd>或<kbd class="hint-key">WASD</kbd>平移</span>
-          <span><kbd class="hint-key">滾輪</kbd>縮放</span>
+          <span><kbd class="hint-key">✋ 視角</kbd>點車輛看狀態</span>
           <span><kbd class="hint-key">Q / E</kbd>旋轉 90°</span>
           <span><kbd class="hint-key">R</kbd>轉向</span>
           <span><kbd class="hint-key">Space</kbd>暫停</span>
@@ -303,6 +318,40 @@ export class HudController {
           </div>
         </div>
       </div>
+
+      <div id="guide-modal" class="modal-backdrop">
+        <div class="hud-panel modal-card guide-card">
+          <div class="panel-header">
+            <span class="panel-title">GRIDFLOW 快速上手指南</span>
+            <button id="guide-close" class="btn btn-mono">✕</button>
+          </div>
+          <div class="guide-grid">
+            <div class="guide-step">
+              <div class="guide-step-title">① 倉儲怎麼運轉？</div>
+              <p><b>L1 教學</b>：<b>頂升車</b>直接從貨架取貨 → 送達<b>綠框出貨口</b>。<br/><b>L2 / L3 / 沙盒</b>：<b>取箱車（高柱）</b>揀貨放上<b>黃框接駁站</b> → <b>頂升車（低身）</b>接手衝刺出貨。</p>
+            </div>
+            <div class="guide-step">
+              <div class="guide-step-title">② 為什麼新加的車在待命？</div>
+              <p>AGV 有訂單或接駁站有貨才會出發！若車隊運能大於訂單量，多餘車輛會亮<b>暗灰燈</b>待命。可點上方 <b>⚡ 來單</b> 馬上派單，或切到 <b>✋ 視角</b> 點擊任意車輛查看原因。</p>
+            </div>
+            <div class="guide-step">
+              <div class="guide-step-title">③ 燈號與操作技巧</div>
+              <div class="led-legend">
+                <span><i style="background:#475569"></i>待命</span>
+                <span><i style="background:#38bdf8"></i>空車前往</span>
+                <span><i style="background:#4ade80"></i>載貨出貨</span>
+                <span><i style="background:#fbbf24"></i>讓道</span>
+                <span><i style="background:#ef4444"></i>塞車</span>
+                <span><i style="background:#2dd4bf"></i>充電</span>
+              </div>
+              <p style="margin-top:6px">選<b>單行道</b>按住拖曳會自動畫出方向箭頭；手機可用<b>雙指縮放平移</b>或點 <b>✋ 視角</b> 單指移動。</p>
+            </div>
+          </div>
+          <div class="modal-actions">
+            <button id="guide-start" class="btn primary" style="width:100%;padding:9px">知道了，開始調度！</button>
+          </div>
+        </div>
+      </div>
     `;
 
     // Bind refs
@@ -316,6 +365,8 @@ export class HudController {
     this.hotSkuDot = this.root.querySelector('#hot-sku-dot')!;
     this.hotSkuText = this.root.querySelector('#hot-sku-text')!;
     this.surgeBadge = this.root.querySelector('#surge-badge')!;
+    this.coachStripEl = this.root.querySelector('#coach-strip')!;
+    this.coachTextEl = this.root.querySelector('#coach-text')!;
     this.audioBtn = this.root.querySelector('#btn-audio')!;
     this.mobileAudioBtn = this.root.querySelector('#btn-mobile-audio')!;
     this.mobileSpeedBtn = this.root.querySelector('#btn-mobile-speed')!;
@@ -337,6 +388,7 @@ export class HudController {
     this.toastEl = this.root.querySelector('#toast')!;
     this.modalBackdrop = this.root.querySelector('#json-modal')!;
     this.modalTextarea = this.root.querySelector('#modal-textarea')!;
+    this.guideBackdrop = this.root.querySelector('#guide-modal')!;
 
     // Event bindings
     this.levelSelect.addEventListener('change', () => {
@@ -349,6 +401,33 @@ export class HudController {
     };
     this.root.querySelector('#btn-reset')!.addEventListener('click', handleReset);
     this.root.querySelector('#btn-mobile-reset')!.addEventListener('click', handleReset);
+
+    const openGuide = () => {
+      this.setMobileDrawer(false);
+      this.guideBackdrop.classList.add('open');
+    };
+    const closeGuide = () => {
+      this.guideBackdrop.classList.remove('open');
+      try {
+        window.localStorage.setItem(GUIDE_SEEN_KEY, '1');
+      } catch {
+        // ignore storage restrictions
+      }
+    };
+    this.root.querySelector('#btn-guide')!.addEventListener('click', openGuide);
+    this.root.querySelector('#btn-mobile-guide')!.addEventListener('click', openGuide);
+    this.root.querySelector('#guide-close')!.addEventListener('click', closeGuide);
+    this.root.querySelector('#guide-start')!.addEventListener('click', closeGuide);
+    this.guideBackdrop.addEventListener('click', (e) => {
+      if (e.target === this.guideBackdrop) closeGuide();
+    });
+
+    this.root.querySelector('#btn-quick-orders')!.addEventListener('click', () => {
+      this.cb.onSpawnOrdersBurst();
+    });
+    this.root.querySelector('#btn-drawer-orders')!.addEventListener('click', () => {
+      this.cb.onSpawnOrdersBurst();
+    });
 
     for (const spd of [0, 1, 2, 4]) {
       const btn = this.root.querySelector<HTMLButtonElement>(`#spd-${spd}`)!;
@@ -494,19 +573,18 @@ export class HudController {
   }
 
   private renderSubPicker(): void {
+    this.subPickerEl.style.display = 'flex';
     if (this.activeTool === 'oneway') {
-      this.subPickerEl.style.display = 'flex';
       this.subPickerEl.innerHTML = `
         <span class="sub-picker-label">單行道</span>
         <span class="dir-badge">${DIR_SYMBOLS[this.activeDir]}</span>
         <button id="btn-rot-dir" class="btn sub-picker-action">轉向 (R)</button>
-        <span class="sub-picker-tip">拖曳自動轉向</span>
+        <span class="sub-picker-tip">按住拖曳自動轉向</span>
       `;
       this.subPickerEl.querySelector('#btn-rot-dir')!.addEventListener('click', () => {
         this.cb.onRotateToolDir();
       });
     } else if (this.activeTool === 'rack') {
-      this.subPickerEl.style.display = 'flex';
       const swatches = SKU_LIST.map(
         (sku) =>
           `<button data-sku="${sku}" class="sku-swatch-btn ${sku === this.activeSku ? 'active' : ''}" style="background:${SKU_HEX[sku]}" title="${SKU_LABELS[sku]}" aria-label="${SKU_LABELS[sku]}"></button>`
@@ -523,13 +601,48 @@ export class HudController {
         });
       });
     } else if (this.activeTool === 'pan') {
-      this.subPickerEl.style.display = 'flex';
       this.subPickerEl.innerHTML = `
-        <span class="sub-picker-label">✋ 視角模式</span>
-        <span class="sub-picker-tip">單指平移 · 雙指縮放</span>
+        <span class="sub-picker-label">✋ 視角與檢視</span>
+        <span class="sub-picker-desc">拖曳移動鏡頭 · 點任意車輛查運作狀態</span>
       `;
-    } else {
-      this.subPickerEl.style.display = 'none';
+    } else if (this.activeTool === 'runner') {
+      const roleTip = this.allowDirectRunnerPick
+        ? '本關可直接揀貨出貨（投放後自動補單出發）'
+        : '從黃框接駁站取貨衝刺綠框出貨口';
+      this.subPickerEl.innerHTML = `
+        <span class="sub-picker-label">頂升車</span>
+        <span class="sub-picker-desc">${roleTip}</span>
+      `;
+    } else if (this.activeTool === 'picker') {
+      this.subPickerEl.innerHTML = `
+        <span class="sub-picker-label">取箱車</span>
+        <span class="sub-picker-desc">從貨架揀貨送至黃框接駁站（無接駁站則直達出貨口）</span>
+      `;
+    } else if (this.activeTool === 'handoff') {
+      this.subPickerEl.innerHTML = `
+        <span class="sub-picker-label">接駁站</span>
+        <span class="sub-picker-desc">取箱車↔頂升車交接緩衝（最多 3 箱，滿載會回堵）</span>
+      `;
+    } else if (this.activeTool === 'charger') {
+      this.subPickerEl.innerHTML = `
+        <span class="sub-picker-label">充電樁</span>
+        <span class="sub-picker-desc">電量低於 22% 的車輛自動前來充電</span>
+      `;
+    } else if (this.activeTool === 'outbound') {
+      this.subPickerEl.innerHTML = `
+        <span class="sub-picker-label">出貨口</span>
+        <span class="sub-picker-desc">貨物送達綠框出貨口即完成訂單</span>
+      `;
+    } else if (this.activeTool === 'inbound') {
+      this.subPickerEl.innerHTML = `
+        <span class="sub-picker-label">入庫口</span>
+        <span class="sub-picker-desc">倉儲進貨端點標記</span>
+      `;
+    } else if (this.activeTool === 'erase') {
+      this.subPickerEl.innerHTML = `
+        <span class="sub-picker-label">清除</span>
+        <span class="sub-picker-desc">點擊或拖曳移除設施、單行道箭頭或 AGV</span>
+      `;
     }
   }
 
@@ -566,11 +679,13 @@ export class HudController {
   }
 
   syncLevelHeader(sim: SimulationEngine): void {
+    this.allowDirectRunnerPick = sim.level.allowDirectRunnerPick;
     if (LEVELS.some((l) => l.id === sim.level.id)) {
       this.levelSelect.value = sim.level.id;
     }
     this.missionTitleEl.textContent = sim.level.objective.title;
     this.missionDescEl.textContent = sim.level.subtitle;
+    this.renderSubPicker();
   }
 
   updateTelemetry(sim: SimulationEngine, fps: number): void {
@@ -590,6 +705,11 @@ export class HudController {
     this.kpiJam.className = `kpi-val ${
       kpi.congestedAgvCount >= 4 ? 'danger' : kpi.congestedAgvCount > 0 ? 'warn' : 'good'
     }`;
+
+    // Live Coach Strip update
+    const tip = sim.getCoachTip();
+    this.coachTextEl.textContent = tip.text;
+    this.coachStripEl.className = `hud-panel coach-strip tone-${tip.tone}`;
 
     // Mobile drawer notification dot (emerald if mission complete, coral if surge)
     this.mobileDrawerDot.className = `drawer-dot ${
@@ -632,7 +752,7 @@ export class HudController {
         .slice(0, 6);
 
       if (activeOrders.length === 0) {
-        this.orderListEl.innerHTML = `<div style="font-size:11.5px;color:var(--text-muted);padding:4px 0">等待新訂單派發...</div>`;
+        this.orderListEl.innerHTML = `<div style="font-size:11.5px;color:var(--text-muted);padding:4px 0">目前無待處理訂單（點 ⚡ +6 來單 可立即派單）</div>`;
       } else {
         this.orderListEl.innerHTML = activeOrders
           .map((o) => {
@@ -675,6 +795,6 @@ export class HudController {
     }
     this.toastTimer = window.setTimeout(() => {
       this.toastEl.classList.remove('visible');
-    }, 2800);
+    }, 3400);
   }
 }
